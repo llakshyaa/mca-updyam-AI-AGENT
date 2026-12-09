@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import streamlit as st
 
 from agent import ComplianceAgent
@@ -358,7 +360,7 @@ def _render_guided_intake() -> None:
         st.success("Your guided assessment is complete!")
 
         with st.expander("Review your collected information", expanded=True):
-            st.json(get_collected_summary(st.session_state.profile))
+            _render_collected_summary(st.session_state.profile)
 
         st.info("Generate your report when you are ready.")
         if st.button("Edit my answers", key="edit_guided_answers"):
@@ -439,6 +441,68 @@ def _render_guided_intake() -> None:
 # AI chat
 # ---------------------------------------------------------------------------
 
+def _get_natural_reply(response) -> str:
+    """Return only the user-facing text, never internal JSON/profile data."""
+    if isinstance(response, dict):
+        data = response
+    else:
+        raw = str(response or "").strip()
+        if not raw:
+            return "I'm sorry, I couldn't generate a response. Please try again."
+
+        # Handle JSON wrapped in Markdown code fences.
+        cleaned = raw
+        if cleaned.startswith("```"):
+            cleaned = cleaned.strip("`").strip()
+            if cleaned.lower().startswith("json"):
+                cleaned = cleaned[4:].strip()
+
+        try:
+            data = json.loads(cleaned)
+        except (json.JSONDecodeError, TypeError):
+            # Ordinary natural-language response: display it unchanged.
+            return raw
+
+    if isinstance(data, dict):
+        reply = (
+            data.get("assistant_reply")
+            or data.get("assistant_message")
+            or data.get("reply")
+            or data.get("response")
+        )
+        next_question = data.get("next_question")
+
+        if reply is not None:
+            reply = str(reply).strip()
+            if next_question:
+                next_question = str(next_question).strip()
+                if next_question and next_question not in reply:
+                    reply = f"{reply}\n\n{next_question}" if reply else next_question
+            return reply or "Let's continue. Could you tell me a little more?"
+
+    # Do not expose an unrecognized structured object to the user.
+    return "I understood your message. Could you tell me a little more about what you need help with?"
+
+
+def _render_collected_summary(profile: dict) -> None:
+    """Show collected details as readable labels instead of raw JSON."""
+    summary = get_collected_summary(profile)
+    if not isinstance(summary, dict) or not summary:
+        st.caption("No details have been collected yet.")
+        return
+
+    for key, value in summary.items():
+        if value in (None, "", [], {}):
+            continue
+        label = str(key).replace("_", " ").strip().capitalize()
+        if isinstance(value, (dict, list)):
+            value = ", ".join(str(item) for item in value) if isinstance(value, list) else "; ".join(
+                f"{nested_key.replace('_', ' ')}: {nested_value}"
+                for nested_key, nested_value in value.items()
+            )
+        st.markdown(f"- **{label}:** {value}")
+
+
 def _handle_question(
     agent: ComplianceAgent,
     raw_question: str,
@@ -475,7 +539,7 @@ def _handle_question(
                         current_profile=st.session_state.profile,
                     )
 
-                answer = result.assistant_message
+                answer = _get_natural_reply(result.assistant_message)
                 st.session_state.profile = result.updated_profile
                 st.session_state.last_error = result.error_message
                 st.session_state.form_version += 1
@@ -484,14 +548,19 @@ def _handle_question(
                 if privacy_block:
                     st.markdown(privacy_block)
 
-                answer = st.write_stream(
-                    agent.stream_answer(
+                # Collect the generated text first so a JSON response can be
+                # converted into a normal chat reply before it reaches the UI.
+                raw_answer = "".join(
+                    str(chunk)
+                    for chunk in agent.stream_answer(
                         clean,
                         history,
                         st.session_state.profile,
                         use_cache=use_cache,
                     )
                 )
+                answer = _get_natural_reply(raw_answer)
+                st.markdown(answer)
 
                 if privacy_block:
                     answer = f"{privacy_block}\n\n{answer}"
@@ -604,8 +673,8 @@ def _render_sidebar(agent: ComplianceAgent) -> None:
         st.progress(completed / total)
         st.caption(f"{completed} of {total} key details collected")
 
-        with st.expander("Collected Data (JSON)", expanded=False):
-            st.json(get_collected_summary(profile))
+        with st.expander("Review collected details", expanded=False):
+            _render_collected_summary(profile)
 
         st.divider()
         config = agent.config
